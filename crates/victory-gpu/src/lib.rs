@@ -110,6 +110,13 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
+
+/// Makes title memory ready for the structure builder's next stages
+/// (`memory::prepare`); the pages that got a place.
+#[cfg(windows)]
+pub fn bvh_prepare(ranges: &[(u64, u64)]) -> usize {
+    memory::prepare(ranges)
+}
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]

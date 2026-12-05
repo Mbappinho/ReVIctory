@@ -349,7 +349,10 @@ extern "system" fn rehydrate(this: usize, list: usize, count: u32, descs: *const
     });
     if !descs.is_null() && count < 1 << 20 {
         // SAFETY: the title passes `count` descriptions, valid for the call.
-        log_rehydrates(unsafe { std::slice::from_raw_parts(descs, count as usize) });
+        let all = unsafe { std::slice::from_raw_parts(descs, count as usize) };
+        log_rehydrates(all);
+        #[cfg(windows)]
+        prepare_rehydrates(all);
     }
     let original = ORIGINAL[2].load(Ordering::Relaxed);
     // SAFETY: as in `build`.
@@ -392,6 +395,50 @@ fn log_rehydrates(all: &[BuildDesc]) {
         *lines += 1 + g.len();
     }
     let _ = out.flush();
+}
+
+/// The title's format of 8-byte quantized positions with a 32-byte header of
+/// bias, swizzle and scale in front of the first vertex.
+const QUANT24: u32 = 16;
+
+/// `VICTORY_BVH_REHYDRATE_PREPARE=1` (diagnostics, off by default): what each
+/// rehydration will read (vertices with the quantized format's header,
+/// indices, transform) made ready in title memory by address before the
+/// builder records its stages ([`victory_gpu::bvh_prepare`]).
+#[cfg(windows)]
+fn prepare_rehydrates(all: &[BuildDesc]) {
+    use std::sync::atomic::AtomicU64;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_BVH_REHYDRATE_PREPARE").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    let mut ranges = Vec::new();
+    for d in all {
+        // SAFETY: the title's descriptions, valid for the call.
+        for g in unsafe { geometries(&d.inputs) } {
+            if g.kind != TRIANGLES {
+                continue;
+            }
+            let stride = (g.vertex_stride & 0x7FFF).max(1);
+            let (start, head) = if g.vertex_format == QUANT24 { (g.vertex_start.saturating_sub(0x20), 0x20) } else { (g.vertex_start, 0) };
+            ranges.push((start, head + u64::from(g.vertex_count) * stride));
+            let index_bytes = match g.index_format {
+                NO_INDICES => 0,
+                57 => 2,
+                _ => 4,
+            };
+            ranges.push((g.index_buffer, u64::from(g.index_count) * index_bytes));
+            ranges.push((g.transform, 48));
+        }
+    }
+    let made = victory_gpu::bvh_prepare(&ranges);
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    let total = MADE.fetch_add(made as u64, Ordering::Relaxed) + made as u64;
+    if calls <= 8 || calls.is_power_of_two() {
+        tracing::info!(calls, ranges = ranges.len(), made, total, "VICTORY_BVH_REHYDRATE_PREPARE: a rehydration's inputs made ready");
+    }
 }
 
 /// Our wrapper of export `name` of `dll` found at `address`, if the probe

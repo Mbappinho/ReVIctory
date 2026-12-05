@@ -1449,6 +1449,35 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
 /// module), every numbered copy
 /// has its view in `heap`'s run and is brought up to date when `list` is
 /// submitted. None if the host cannot hold it; the draw is then dropped.
+/// `VICTORY_BVH_REHYDRATE_PREPARE=1` (diagnostics, off by default): title
+/// memory a builder stage will read through pointers its arguments do not
+/// show (a rehydration's vertices, indices and transforms, from the
+/// description the title gives the builder), made ready before the stage is
+/// recorded. A rehydration runs once: what it reads from a page with no copy
+/// stays 0 in the structure for good, though the fault note gives the page
+/// a copy for the next frame. Returns the pages that got a place here.
+pub(crate) fn prepare(ranges: &[(u64, u64)]) -> usize {
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Memory::new();
+    }
+    let Some(m) = guard.as_mut() else { return 0 };
+    let mut made = 0;
+    for &(address, len) in ranges {
+        if address == 0 || len == 0 {
+            continue;
+        }
+        while m.free.len() < spare_pages() && m.pages.len() + m.free.len() < most_pages() && m.another() {}
+        let first = address / PAGE;
+        let last = (address + len - 1) / PAGE;
+        let before = (first..=last).filter(|&p| m.copy_of(p).is_none()).count();
+        m.ready(address, len);
+        let after = (first..=last).filter(|&p| m.copy_of(p).is_none()).count();
+        made += before - after;
+    }
+    made
+}
+
 pub(crate) fn ready(
     list: &HostList,
     heap: &HostHeap,
