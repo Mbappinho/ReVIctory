@@ -347,10 +347,51 @@ extern "system" fn rehydrate(this: usize, list: usize, count: u32, descs: *const
         c.rehydrate_calls += 1;
         c.rehydrated += u64::from(count);
     });
+    if !descs.is_null() && count < 1 << 20 {
+        // SAFETY: the title passes `count` descriptions, valid for the call.
+        log_rehydrates(unsafe { std::slice::from_raw_parts(descs, count as usize) });
+    }
     let original = ORIGINAL[2].load(Ordering::Relaxed);
     // SAFETY: as in `build`.
     let f: RehydrateFn = unsafe { std::mem::transmute::<usize, RehydrateFn>(original) };
     f(this, list, count, descs, sizes)
+}
+
+/// `VICTORY_BVH_REHYDRATE_LOG=<file>` (diagnostics): every rehydration the
+/// title asks for, with its geometries, one line each (`rehydrate <dest>
+/// <flags> <geometries>`, then `  g <vertex format> <vertex start> <vertex
+/// count> <stride> <index format> <index buffer> <index count> <transform>`),
+/// to find what a rehydrated structure was made from. At most 400,000 lines.
+fn log_rehydrates(all: &[BuildDesc]) {
+    use std::io::Write;
+    static LOG: std::sync::Mutex<Option<(std::io::BufWriter<std::fs::File>, usize)>> = std::sync::Mutex::new(None);
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(path) = PATH.get_or_init(|| std::env::var_os("VICTORY_BVH_REHYDRATE_LOG").map(Into::into)) else {
+        return;
+    };
+    let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    if log.is_none() {
+        let Ok(file) = std::fs::File::create(path) else { return };
+        *log = Some((std::io::BufWriter::new(file), 0));
+    }
+    let Some((out, lines)) = log.as_mut() else { return };
+    for d in all {
+        if *lines >= 400_000 {
+            return;
+        }
+        // SAFETY: the title's descriptions, valid for the call.
+        let g = unsafe { geometries(&d.inputs) };
+        let _ = writeln!(out, "rehydrate {:#x} {:#x} {}", d.dest, d.inputs.flags, g.len());
+        for x in &g {
+            let _ = writeln!(
+                out,
+                "  g {} {:#x} {} {:#x} {} {:#x} {} {:#x}",
+                x.vertex_format, x.vertex_start, x.vertex_count, x.vertex_stride, x.index_format, x.index_buffer, x.index_count, x.transform
+            );
+        }
+        *lines += 1 + g.len();
+    }
+    let _ = out.flush();
 }
 
 /// Our wrapper of export `name` of `dll` found at `address`, if the probe
